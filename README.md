@@ -1,108 +1,80 @@
 # Physics-Aware Tactical Telemetry Engine
 
-A cross-language (Python-to-Java) real-time drone tracking and state-estimation pipeline designed for low-bandwidth, high-interference radio links.
+A cross-language (Python-to-Java) drone telemetry engine that replaces fixed-rate position streaming with synchronized kinematic dead reckoning over binary UDP — built for low-bandwidth, lossy radio links. This is a simulation with fault injection, not real flight hardware.
 
-Traditional drone telemetry systems continuously broadcast fixed-rate GPS updates (10-50 Hz), which can saturate narrow long-range channels, waste power, increase RF detectability, and break down under packet loss. This engine replaces constant polling with synchronized kinematic dead reckoning: the drone stays radio-silent during predictable flight while the ground station keeps an accurate live track.
+## The problem
 
-![Telemetry benchmark](telemetry_benchmark.png)
-
-## Tech stack
-
-- **Java** - NIO `ByteBuffer`, concurrency (`ConcurrentHashMap`, `ScheduledExecutorService`), UDP sockets
-- **Python** - `struct`, `socket`, `threading`, `matplotlib`
-- **Concepts** - binary serialization, distributed systems, dead reckoning, fault injection
+Traditional telemetry broadcasts GPS updates at a fixed 10-50 Hz. That saturates narrow long-range channels, wastes power, and still produces a jumpy track when packets are lost. If both ends run the same physics model, the drone only needs to transmit when reality disagrees with the prediction.
 
 ## Architecture
 
-### Edge node (Python) - `edge-node/`
-
-Simulates a 50 Hz autonomous flight profile - straight cruise, a sudden crosswind gust, and a banking turn - while running a shadow copy of the ground station's physics predictor:
-
 ```text
-P = P0 + V0 * dt + 0.5 * A0 * dt^2
+Python edge node (50 Hz sim)      "Bad Radio" proxy          Java ground station
+edge-node/                        link-proxy/                ground-station/
+┌──────────────────────┐  UDP    ┌──────────────────┐  UDP  ┌──────────────────────┐
+│ flight simulation    │ ──────► │ 40% packet loss  │ ────► │ ByteBuffer decode    │
+│ dead reckoning       │ 52-byte │ 50-250 ms jitter │       │ sequence/stale drop  │
+│ send if drift > 0.5m │ binary  │ out-of-order     │       │ lag compensation     │
+│ + heartbeat          │ packets │ delivery         │       │ blending, alerts     │
+└──────────────────────┘         └──────────────────┘       └──────────────────────┘
 ```
 
-It transmits a custom 52-byte big-endian binary UDP packet only when real motion drifts more than 0.5 m from the predicted path, backed by a 2-second heartbeat for liveness detection.
+## Core modules
 
-### Fault-injection proxy - `link-proxy/`
+- **Edge node (`edge-node/`, Python)** — simulates 3D flight at 50 Hz (cruise, crosswind gust, banking turn). It dead-reckons its own predicted position, `P = P0 + V0*dt + 0.5*A0*dt^2`, and transmits only when actual motion drifts more than **0.5 m** from that prediction, plus a periodic heartbeat.
+- **Link proxy (`link-proxy/`, Python)** — the "Bad Radio": forwards UDP while injecting 40% loss, 50-250 ms jitter, and out-of-order delivery, so resilience is measured, not assumed.
+- **Ground station (`ground-station/`, Java)** — decodes packets with NIO `ByteBuffer`, tracks drones in a `ConcurrentHashMap`, extrapolates each track between updates, and raises geofence / link-loss alerts.
 
-The "Bad Radio" proxy sits between the drone and ground station and sabotages the UDP stream in real time: it drops 40% of packets and injects 50-250 ms of random per-packet jitter using independent timers, triggering authentic out-of-order arrival.
+## Protocol
 
-### Ground station (Java) - `ground-station/`
+A fixed **52-byte big-endian binary UDP packet** (Python `struct` ↔ Java `ByteBuffer`) carrying drone ID, sequence number, timestamp, and position/velocity/acceleration state. No JSON, no per-packet parsing overhead, and the sequence number lets the receiver detect loss and reordering.
 
-A multi-threaded UDP ingestion and tracking server (`DatagramSocket`, `ConcurrentHashMap`, `ScheduledExecutorService`) that:
+## Resilience
 
-- unpacks binary payloads via `ByteBuffer`
-- drops stale out-of-order packets in O(1) time using sequence numbers
-- compensates for radio lag using sender timestamps
-- smooths post-loss position corrections via 250 ms linear convergence blending
-- fires live geofence breach (`Y > 30 m`) and 5-second link-loss alerts
+- Stale or out-of-sequence packets are dropped, never applied backwards.
+- Lag compensation projects each received state forward to "now" before use.
+- Corrections are blended into the predicted track instead of snapping, so the displayed position stays smooth under jitter.
+- Heartbeats distinguish a quiet, predictable drone from a lost link; geofence breaches raise alerts.
 
-### Benchmarking and radar simulation - `edge-node/analyze.py`, `edge-node/simulate.py`
+## Benchmark
 
-Logs synchronized flight truth, ground predictions, and microsecond latency metrics to CSV, then generates error-recovery charts and a real-time 2D tactical radar HUD replay showing RF jamming events and drift recovery.
-
-## Measured performance (20-second jammed flight)
+![Telemetry benchmark](telemetry_benchmark.png)
 
 | Metric | Result |
-| --- | --- |
-| Bandwidth saved | **99.33%** - 988 bytes transmitted (19 binary packets) vs. 147,000 bytes for naive 50 Hz JSON streaming |
-| Tracking accuracy under 40% loss | **1.11 m mean error** (12.58 m max post-drop spike), 12/19 packets surviving, 135 ms average radio lag |
-| Java ingestion latency | **47 us median (p50)**, **1,805 us tail (p99)** packet-processing time |
+|---|---|
+| Bandwidth saved vs fixed-rate streaming | **99.33%** (988 vs 147,000 bytes) |
+| Mean tracking error | **1.11 m** |
+| Ground-station processing, p50 | **47 µs** |
+| Link conditions | 40% loss, 50-250 ms jitter, out-of-order |
 
-Sample logs from this run are included: `truth_log.csv`, `ground_log.csv`, and `metrics_log.csv`.
-
-## How to run
-
-Start the three components in this order, each in its own terminal.
-
-**1. Ground station (Java, UDP 5001)**
-
-```bash
-cd ground-station
-javac *.java
-java Main
-```
-
-**2. Bad Radio proxy (Python, UDP 5000 -> 5001)**
-
-```bash
-cd link-proxy
-python main.py
-```
-
-**3. Edge node (Python)**
-
-```bash
-cd edge-node
-python main.py
-```
-
-**4. Analysis and replay**
-
-```bash
-cd edge-node
-python analyze.py    # benchmark report + charts
-python simulate.py   # 2D tactical radar HUD replay
-```
-
-`analyze.py` and `simulate.py` need `matplotlib`:
-
-```bash
-pip install matplotlib
-```
+Raw logs (`truth_log.csv`, `ground_log.csv`, `metrics_log.csv`) are in the repo root; `edge-node/analyze.py` regenerates the analysis.
 
 ## Project structure
 
 ```text
-.
-|-- edge-node/        # Python drone simulator, protocol, kinematics, analysis
-|-- link-proxy/       # Python fault-injection proxy (40% loss, 50-250 ms jitter)
-|-- ground-station/   # Java UDP tracking server
-|-- truth_log.csv     # synchronized flight truth
-|-- ground_log.csv    # ground-station predictions
-|-- metrics_log.csv   # per-packet lag / processing metrics
-`-- telemetry_benchmark.png
+edge-node/        Python flight simulation, kinematics, protocol, analysis
+link-proxy/       Python fault-injection UDP proxy
+ ground-station/   Java UDP receiver, tracking, alerts
+*.csv, *.png      benchmark logs and chart
 ```
 
+## How to run
 
+Start each component in its own terminal, in this order:
+
+```bash
+# 1. Ground station (Java)
+cd ground-station && javac *.java && java Main
+
+# 2. Bad Radio proxy (Python)
+cd link-proxy && python main.py
+
+# 3. Edge node (Python)
+cd edge-node && python main.py
+```
+
+## Roadmap
+
+- Multiple simultaneous drones with per-drone track quality scoring
+- Adaptive drift threshold based on link quality
+- Live map visualization of predicted vs corrected tracks
