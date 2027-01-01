@@ -105,6 +105,4 @@ pip install matplotlib
 `-- telemetry_benchmark.png
 ```
 
-## Notes
 
-This is a simulation and systems-engineering project: flight, radio loss, and jamming are simulated locally over UDP, not measured on real drone hardware or a real RF link.
